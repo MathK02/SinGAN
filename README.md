@@ -1,10 +1,10 @@
-# Anomaly Transformer: reimplementation and Max Only vs Minimax study
+# SinGAN: reimplementation and study of padding, hyperparameters and discriminator losses
 
-PyTorch reimplementation from scratch of **Anomaly Transformer: Time Series Anomaly Detection with Association Discrepancy** (Xu et al., ICLR 2022), plus an experimental comparison of its two training strategies on spacecraft telemetry (MSL, SMAP), a real univariate series (NYC Taxi) and a synthetic benchmark covering five anomaly types.
+PyTorch reimplementation of **SinGAN: Learning a Generative Model from a Single Natural Image** (Shaham, Dekel, Michaeli, ICCV 2019), followed by three experiments: hyperparameter choices, boundary conditions (zero vs circular padding), and replacement of the adversarial discriminator by explicit patch-based losses.
 
-Mini-project for *Machine Learning for Time Series*, MVA (ENS Paris-Saclay), 2025/2026. Authors: Tristan Lecourtois (synthetic experiments) and Mathéo Kina (real-world experiments).
+Project for the *Deep Learning* course, MVA (ENS Paris-Saclay). Authors: Tristan Lecourtois and Mathéo Kina.
 
-[Report](report.pdf) | [Original paper](article.pdf) | [Notebook](Anomaly_transorfer.ipynb)
+[Poster](poster.pdf) | [Original paper](paper.pdf) | [Notebook](SinGAN.ipynb)
 
 ## Contents
 
@@ -12,204 +12,206 @@ Mini-project for *Machine Learning for Time Series*, MVA (ENS Paris-Saclay), 202
 - [Method](#method)
 - [Repository structure](#repository-structure)
 - [Quick start](#quick-start)
-- [Experimental setup](#experimental-setup)
-- [Results](#results)
-- [Limitations and discussion](#limitations-and-discussion)
+- [Configuration](#configuration)
+- [Experiments and results](#experiments-and-results)
+- [Notes and limitations](#notes-and-limitations)
 - [References](#references)
 
 ## Summary
 
-| Dataset | Type | Best strategy | F1 (%) |
-|---|---|---|---|
-| MSL | Multivariate (55 dims) | Minimax | 88.13 |
-| SMAP | Multivariate (25 dims) | Max Only | 70.80 |
-| NYC Taxi (NAB) | Univariate | Max Only | about 98 |
-| Synthetic (4 anomaly types) | Univariate | Minimax (only strategy reported) | 59.7 on average |
+SinGAN learns the internal patch statistics of one single image with a pyramid of fully convolutional GANs, and can then generate new images with the same global structure and textures but a different layout.
 
-- The implementation reproduces the expected training dynamics: reconstruction loss goes down, association discrepancy goes up then stabilises.
-- Minimax does **not** consistently outperform Max Only in our runs, contrary to the paper.
-- Pattern anomalies (shapelet, seasonal, trend) are detected more easily than point anomalies, and the threshold choice is the main weakness.
+What this repository contains:
+
+- A faithful reimplementation of the original multi-scale training (WGAN-GP, reconstruction loss, noise amplitude per scale) and of the SIFID metric used to monitor training.
+- A study of hyperparameters and of zero vs circular padding, evaluated with SIFID.
+- Three alternative generator losses replacing the discriminator: **Fréchet distance** on patch statistics, **Nearest Neighbour patch loss**, and an **Aligned NN patch loss**.
+
+Main findings (see the [poster](poster.pdf) for details):
+
+- Tuning hyperparameters improves image quality.
+- Circular padding preserves local visual elements but breaks global spatial structure (misplaced objects, incoherent layouts), so zero padding is kept.
+- Replacing the discriminator by an explicit loss reduces the training cost per scale while keeping the visual quality high.
 
 ## Method
 
-Normal points are strongly associated with their temporal neighbours, while anomalies break this locality. Each time step is described by two attention distributions:
-
-- **Prior-association** `P`: a Gaussian kernel with a learned scale `σ_i`, encoding the adjacent-concentration bias.
-- **Series-association** `S`: standard self-attention learned from the data.
-
-The **association discrepancy** is their symmetrised KL divergence, averaged over layers:
+An image `x` is downsampled into a pyramid `x_0, ..., x_N` (scale factor `r`, 0.75 by default). One generator `G_n` and one patch discriminator `D_n` are trained per scale, from coarse to fine, and frozen once trained. Generation starts from noise at the coarsest scale, and each generator refines the upsampled output of the previous one:
 
 ```
-AssDis(i) = 1/L * sum_l [ KL(P_i || S_i) + KL(S_i || P_i) ]
+x~_N = G_N(z_N)
+x~_n = G_n(z_n, upsample(x~_{n+1}))     for n < N
 ```
 
-The anomaly score combines it with the reconstruction error:
+Each scale is trained with:
 
 ```
-AnomalyScore(X) = Softmax(-AssDis(X)) * ||X - X_hat||^2
+min_G max_D  L_adv(G, D) + alpha * L_rec(G)
 ```
 
-Anomalies are expected to have a low discrepancy (they can only associate locally), so a low `AssDis` combined with a high reconstruction error gives a high score.
+- `L_adv`: WGAN-GP loss (gradient penalty weight `lambda_grad`).
+- `L_rec = || G(z_rec, x~_rec_{n+1}) - x_n ||^2`: guarantees that a noise map reproducing the original image exists. The RMSE of this reconstruction also sets the noise amplitude of each scale.
+- The discriminator is a Markovian patch discriminator with a receptive field of 11 x 11 (5 layers, 3 x 3 kernels), identical for the generator body (residual output: `G(z, y) = body(z) + y`).
+- Quality is monitored per scale with **SIFID** (Single Image Fréchet Inception Distance), computed between the generated image and the real image at that scale.
 
-![Model architecture](images/structure_modele.png)
+### Alternative losses (notebook, section 2)
 
-### Training strategies
-
-| Strategy | Loss |
+| Loss | Idea |
 |---|---|
-| **Max Only** | Reconstruction loss while maximising `AssDis` directly. |
-| **Minimax** | Alternates two phases. *Minimise*: `L = rec + λ·AssDis(P, S.detach())`, so the prior adapts to the series. *Maximise*: `L = rec − λ·AssDis(P.detach(), S)`, so the series is pushed away from the prior. This avoids the collapse of `σ` that direct maximisation causes. |
-
-`λ = 3`, as in the original paper.
+| **Fréchet distance** | Match the mean and covariance of real and generated patches, `||mu_r - mu_g||^2 + Tr(S_r + S_g - 2 (S_r S_g)^(1/2))`. No discriminator to train. |
+| **Nearest Neighbour patch loss** | Each generated patch is pulled towards its closest real patch, `E_{p_g} min_{p_r} ||p_g - p_r||^2`. Also available in a batch-normalised variant (`NearestNeighborPatchLoss_5`). |
+| **Aligned NN patch loss** | Patches are compared at identical spatial locations, which improves fine-scale consistency. |
 
 ## Repository structure
 
 ```
 .
-├── Anomaly_transorfer.ipynb   # model, training, evaluation, all experiments
-├── report.pdf                 # project report
-├── article.pdf                # original paper
-├── MSL/                       # MSL_{train,test,test_label}.npy   (55 dims)
-├── SMAP/                      # SMAP_{train,test,test_label}.npy  (25 dims)
-└── images/                    # figures used in the report
+├── main.py             # entry point: configuration, pyramid, training on one image
+├── training.py         # multi-scale training loop, D / G updates, SIFID tracking
+├── models.py           # generator, WGAN discriminator, InceptionV3 feature extractor
+├── functions.py        # helpers: pyramid, noise, draw_concat, gradient penalty, SIFID, config
+├── imresize.py         # resizing utilities (Assaf Shocher's resizer)
+├── visualization.py    # real vs fake figures across scales
+├── SinGAN.ipynb        # full study: original SinGAN, sampling, alternative losses
+├── requirements.txt
+├── Input/              # source images (balloons, colusseum, etretat, tajmahal, zebra)
+├── Output/             # generated samples (etretat, tajmahal, zebra)
+├── plots/              # comparison figures (scales, padding, losses, learning rate)
+├── paper.pdf           # original paper
+└── poster.pdf          # project poster
 ```
 
-The notebook is organised in the following sections:
-
-| Section | Main objects |
-|---|---|
-| Model | `AnomalyAttention`, `AnomalyTransformer` |
-| Data | `TimeSeriesDataset` (per-channel standardisation, sliding windows), `load_dataset` |
-| Losses and training | `my_kl_loss`, `train_max_only`, minimax training, `train_minimax_detailed` |
-| Evaluation | `compute_anomaly_scores`, top-r% threshold, point-adjustment, P / R / F1 |
-| Experiments | `compare_max_vs_minimax` (MSL, SMAP), NYC Taxi, `run_complete_benchmark` (synthetic) |
+The `.py` files implement the original SinGAN training. The alternative-loss experiments (Fréchet, NN, Aligned NN) and the sampling code are in `SinGAN.ipynb`.
 
 ## Quick start
 
 ### Installation
 
 ```bash
-git clone https://github.com/MathK02/Anomaly_transformer.git
-cd Anomaly_transformer
-pip install torch numpy pandas matplotlib scikit-learn jupyter
+git clone https://github.com/MathK02/SinGAN.git
+cd SinGAN
+pip install -r requirements.txt
 ```
 
-A GPU is recommended (`d_model=512`, 3 layers, 8 heads); the code falls back to CPU automatically.
+`requirements.txt` lists: matplotlib, scikit-image, scikit-learn, scipy, numpy, torch, torchvision. The pretrained InceptionV3 weights used for SIFID are downloaded by torchvision on first run, so an internet connection is needed once. A GPU is strongly recommended; the code falls back to CPU otherwise.
 
-### Data paths
+### Train on an image
 
-In the second cell of the notebook, set `BASE_PATH` and `DATA_PATH`. They currently point to a local Windows folder, so replace them with the directory that contains the `.npy` files. The notebook expects flat file names (`MSL_train.npy`, `MSL_test.npy`, `MSL_test_label.npy`, ...), so either copy the files from `MSL/` and `SMAP/` into one folder or adapt the paths.
+1. Put your image in `Input/`.
+2. In `main.py`, set the image name (default is `etretat.jpg`):
 
-### Running an experiment
+   ```python
+   opt.input_name = 'your_image.jpg'
+   ```
 
-```bash
-jupyter notebook Anomaly_transorfer.ipynb
-```
+3. Run:
 
-Run the cells in order, or call the high-level functions directly:
+   ```bash
+   python main.py
+   ```
+
+Models are saved in `TrainedModels/<image>/scale_factor=0.750000,alpha=10/`, with one sub-folder per scale (`real_scale.png`, `fake_sample.png`, `G(z_opt).png`, `netG.pth`, `netD.pth`, `z_opt.pth`) and the global `Gs.pth`, `Zs.pth`, `reals.pth`, `NoiseAmp.pth`.
+
+### Generate new samples
+
+Sampling is done in the notebook (`GenerateSamples`): load the four `.pth` files, then
 
 ```python
-# Max Only vs Minimax on MSL (or 'SMAP')
-results, model_max, model_minimax = compare_max_vs_minimax(
-    dataset_name="MSL",
-    window_size=100,
-    num_epochs=10,
-    threshold_ratio=0.01,
-    lr=1e-4,
-    k=3.0,
-    device=device,
-)
+Gs       = torch.load(path + "Gs.pth",       map_location="cpu", weights_only=False)
+Zs       = torch.load(path + "Zs.pth",       map_location="cpu", weights_only=False)
+reals    = torch.load(path + "reals.pth",    map_location="cpu", weights_only=False)
+NoiseAmp = torch.load(path + "NoiseAmp.pth", map_location="cpu", weights_only=False)
 
-# Full synthetic pipeline: generation, benchmark, figures
-run_complete_benchmark(output_dir="./synthetic_benchmark", device=device)
+out = GenerateSamples(Gs, Zs, reals, NoiseAmp, n_samples=5)   # saves Sample_1.png ... Sample_5.png
 ```
 
-### Data notes
+The notebook was written for Google Colab (paths such as `/content/TrainedModels/...`); adapt them to your machine.
 
-- MSL and SMAP are provided in this repository (test labels included).
-- NYC Taxi and its labels are downloaded at run time from the [Numenta Anomaly Benchmark](https://github.com/numenta/NAB), so an internet connection is needed for that section.
-- Synthetic datasets are generated by the notebook (`SyntheticDataGenerator`); nothing to download.
-- SMD and PSM are checked by the notebook but are not included here.
+## Configuration
 
-## Experimental setup
+All hyperparameters are set in `get_arguments()` (`main.py`). Main values:
 
-| Parameter | Value |
-|---|---|
-| Encoder layers / heads / `d_model` | 3 / 8 / 512 |
-| Window size | 100 |
-| Optimiser | Adam, learning rate 1e-4 |
-| Epochs / batch size | 10 / 32 |
-| Association weight `λ` | 3 |
-| Threshold | top 1 % highest anomaly scores |
-| Metrics | Precision, Recall, F1 with point-adjustment (as in the paper) |
-
-**Point-adjustment.** If any point of a ground-truth anomalous segment is detected, the whole segment counts as detected. This follows the original paper and reflects the fact that one alert triggers an investigation of the surrounding window, but it also makes scores more optimistic than strict point-wise metrics, so they should be compared with that in mind.
-
-## Results
-
-### MSL and SMAP
-
-| Dataset | Strategy | P (%) | R (%) | F1 (%) |
-|---|---|---|---|---|
-| MSL | Max Only | 91.72 | 83.87 | 87.62 |
-| MSL | Minimax | 92.40 | 84.00 | **88.13** |
-| SMAP | Max Only | 89.40 | 58.60 | **70.80** |
-| SMAP | Minimax | 89.10 | 56.40 | 69.00 |
-
-Minimax brings a very small gain on MSL and is slightly worse on SMAP. Training behaves as expected: the reconstruction loss decreases while the association discrepancy increases and then stabilises.
-
-<p align="center">
-  <img src="images/msl_rec_loss.png" width="45%" alt="Reconstruction loss on MSL">
-  <img src="images/msl_assoc_dis.png" width="45%" alt="Association discrepancy on MSL">
-</p>
-
-<p align="center">
-  <img src="images/ground_truth_msl.png" width="45%" alt="Ground truth anomalies on MSL">
-  <img src="images/anomaly_score_msl.png" width="45%" alt="Anomaly score on MSL">
-</p>
-
-### NYC Taxi (NAB)
-
-| Strategy | Recall (%) | F1 (%) |
+| Parameter | Default | Meaning |
 |---|---|---|
-| Max Only | 100 | about 98 |
-| Minimax | 90.7 | about 93 |
+| `scale_factor` | 0.75 | Ratio between consecutive pyramid scales |
+| `min_size` / `max_size` | 25 / 250 | Smallest and largest image side in the pyramid |
+| `niter` | 1000 | Training iterations per scale |
+| `lr_g` / `lr_d` | 5e-4 | Learning rates (decay by `gamma = 0.1` at iteration 1600) |
+| `Gsteps` / `Dsteps` | 3 / 3 | Generator and discriminator updates per iteration |
+| `alpha` | 10 | Weight of the reconstruction loss |
+| `lambda_grad` | 0.1 | Gradient penalty weight (WGAN-GP) |
+| `noise_amp` | 0.1 | Initial noise amplitude |
+| `nfc` / `min_nfc` | 32 / 32 | Feature channels, doubled every 4 scales (capped at 128) |
+| `ker_size` / `num_layer` | 3 / 5 | Convolution kernel and depth (11 x 11 receptive field) |
+| `padd_size` | 0 | Convolution padding; zero-padding is applied around inputs |
+| `beta1` | 0.5 | Adam parameter |
 
-On this simple univariate series, the extra complexity of Minimax does not pay off.
+The number of scales is computed automatically so that the coarsest image reaches `min_size`.
+
+## Experiments and results
+
+### Original SinGAN
+
+Real vs generated images at several scales, and random samples generated from noise (`Output/`):
 
 <p align="center">
-  <img src="images/training_curves_taxi.png" width="45%" alt="Training curves on NYC Taxi">
-  <img src="images/confusion%20matrix_taxi.png" width="45%" alt="Confusion matrix on NYC Taxi">
+  <img src="plots/summary_scales_real_vs_fake_etretat.png" width="80%" alt="Real vs fake across scales, Etretat">
 </p>
 
-### Synthetic benchmark
+<p align="center">
+  <img src="Output/etretat/etretat_singan_samples.png" width="45%" alt="Generated samples, Etretat">
+  <img src="Output/tajmahal/tajmahal_singan_samples.png" width="45%" alt="Generated samples, Taj Mahal">
+</p>
 
-Univariate series following the taxonomy of Lai et al. (NeurIPS 2021): five anomaly types, each injected alone (1 to 3 % of the test set), 20k points for train and for test, Minimax training.
+<p align="center">
+  <img src="Output/zebra/zebra_singan_samples.png" width="60%" alt="Generated samples, zebra">
+</p>
 
-![Anomaly types](images/example_anomaly_types.png)
+### Hyperparameters
 
-| Anomaly type | P (%) | R (%) | F1 (%) |
-|---|---|---|---|
-| Point-global | 47.5 | 72.0 | 57.5 |
-| Pattern-shapelet | 48.0 | 100.0 | 64.6 |
-| Pattern-seasonal | 39.0 | 89.0 | 54.0 |
-| Pattern-trend | 49.0 | 88.0 | 62.5 |
-| **Average** | 45.9 | 87.3 | 59.7 |
+The effect of the training hyperparameters (learning rate, scale factor, number of scales) is measured with SIFID. Learning rate comparison:
 
-Point-contextual anomalies are excluded from the table because the results were very poor.
+<p align="center">
+  <img src="plots/comparison_learning_rate.png" width="45%" alt="Learning rate comparison">
+  <img src="plots/learning_rate.png" width="45%" alt="Learning rate">
+</p>
 
-## Limitations and discussion
+### Boundary conditions: zero vs circular padding
 
-- **No consistent gain from Minimax.** Our results differ from the paper. Likely causes are the threshold and window choices, the number of epochs, and other training details we did not tune.
-- **Threshold sensitivity.** On the synthetic data, recall is high but precision is low (about 46 % on average): the detector flags too many points, and a fixed top-1 % rule is a poor fit when the real anomaly ratio differs.
-- **Point-contextual anomalies** are essentially not detected.
-- **Dataset dependence.** Minimax is expected to help on large, complex multivariate data, whereas simple series are well handled by Max Only.
-- **Single runs.** Results come from one training run per setting; there are no confidence intervals over seeds.
+Circular padding keeps local elements but disrupts the global structure of the scene.
 
-Possible extensions: threshold selection that does not rely on a known anomaly ratio, evaluation without point-adjustment, multiple seeds, and the SMD and PSM datasets.
+<p align="center">
+  <img src="plots/summary_scales_real_vs_fake_circular_paddingetretat.png" width="80%" alt="Circular padding, Etretat">
+</p>
+
+<p align="center">
+  <img src="plots/summary_scales_real_vs_fake_circular_paddingtajmahal.png" width="45%" alt="Circular padding, Taj Mahal">
+  <img src="plots/summary_scales_real_vs_fake_circular_paddingzebra.png" width="45%" alt="Circular padding, zebra">
+</p>
+
+### Alternative losses: Fréchet vs Nearest Neighbour patch loss
+
+Real image and generated images across scales for the two explicit losses:
+
+<p align="center">
+  <img src="plots/summary_scales_real_vs_models_etretat.png" width="80%" alt="Real vs Frechet vs NNPL, Etretat">
+</p>
+
+<p align="center">
+  <img src="plots/summary_scales_real_vs_models_tajmahal.png" width="80%" alt="Real vs Frechet vs NNPL, Taj Mahal">
+</p>
+
+Removing the discriminator network reduces the training cost per scale while keeping the visual quality high. The comparison is qualitative (figures above) and based on SIFID curves during training; see the poster for the discussion.
+
+## Notes and limitations
+
+- Evaluation relies on SIFID and on visual inspection of a few images (Etretat, Taj Mahal, zebra, balloons, Colosseum); there is no large-scale quantitative benchmark.
+- SIFID is computed on early Inception features (64 dimensions) and on a single image per scale, so it should be read as a training monitor rather than an absolute quality score.
+- `main.py` runs the original training only. The alternative losses live in the notebook and are not yet exposed as command-line options.
+- `models.py` loads InceptionV3 with `pretrained=True`, which is deprecated in recent torchvision versions (a warning is printed; it may need to be replaced by the `weights=` argument).
+- `torch.autograd.set_detect_anomaly(True)` is enabled in the training loop for debugging and slows training; disable it for long runs.
+- Trained models (`TrainedModels/`) are not versioned in this repository.
 
 ## References
 
-- J. Xu, H. Wu, J. Wang, M. Long. *Anomaly Transformer: Time Series Anomaly Detection with Association Discrepancy.* ICLR 2022.
-- K.-H. Lai, D. Zha, J. Xu, Y. Zhao, G. Wang, X. Hu. *Revisiting Time Series Outlier Detection: Definitions and Benchmarks.* NeurIPS Datasets and Benchmarks 2021.
-- Numenta Anomaly Benchmark (NAB): https://github.com/numenta/NAB
+- T. R. Shaham, T. Dekel, T. Michaeli. *SinGAN: Learning a Generative Model from a Single Natural Image.* ICCV 2019. https://arxiv.org/abs/1905.01164
+- A. Shocher. Image resizer used in `imresize.py`: https://github.com/assafshocher/resizer
